@@ -1,0 +1,6 @@
+asset_tag,name,category,manufacturer,model,serial_number,specifications,location,custodian,condition,purchase_date,warranty_expires_on,next_maintenance_due_on,notes
+IT-SMP-0001,Sample Laptop 15,Laptop,Dell,Latitude 5440,SN-SMP-0001,"16 GB RAM, 512 GB SSD (sample spec)",Import Room (sample),Dewi Lestari,good,2026-01-15,2029-01-15,2027-01-15,Sample row 1 — replace with real data
+IT-SMP-0002,Sample Monitor 27,Monitor,Lenovo,T27i-30,SN-SMP-0002,,Import Room (sample),"Prameswari, Ayu (sample)",good,2026-02-01,2028-02-01,,Sample row 2 — custodian will be auto-created
+IT-SMP-0003,Sample Laser Printer,Printer,HP,M404dn,SN-SMP-0003,Duplex network printer,Import Room (sample),,fair,2025-06-10,2027-06-10,2026-12-01,Sample row 3 — blank serial and custodian
+IT-SMP-0004,Sample Switch 8-port,Network,MikroTik,hEX,SN-SMP-0004,,Import Room (sample),,unknown,,,,Sample row 4 — minimal columns
+IT-SMP-0005,Sample Tablet 10,Tablet,Apple,iPad 9,SN-SMP-0005,,Spare Shelf (sample),,good,2026-03-20,2028-03-20,,Sample row 5 — second new location
