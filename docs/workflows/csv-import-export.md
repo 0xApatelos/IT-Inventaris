@@ -2,12 +2,34 @@
 
 ## Import policy (summary)
 
-- Creates **new assets only**, always with status `available`. Import cannot
-  change existing assets, create assignments, or import retired devices.
-- **All-or-nothing**: if one row is invalid, the commit imports nothing.
+Two modes, one template (ADR 0010 create / ADR 0013 update):
+
+**Create mode** (`/api/imports/assets/preview|commit`):
+- Creates **new assets only**, always with status `available`. An existing
+  tag is an error. Import cannot create assignments or import retired devices.
 - Unknown Location/Custodian names are **auto-created** and marked `new` in
   the preview (owner decision, ADR 0001/0010).
+
+**Update mode** (`/api/imports/assets/updates/preview|commit`):
+- Updates **existing assets** matched by `asset_tag`; a missing tag is an
+  error. Empty cells leave fields unchanged — there is no clearing via CSV.
+- **Workflow fields are rejected, not ignored**: a `custodian` naming a
+  different active custodian is an error (use assign/transfer); `status` is
+  not a template column at all; retired assets are read-only.
+- **No reference-data creation**: unknown location/custodian names are row
+  errors (use the create mode or the management page first).
+- The preview shows a real diff (`field: from → to`) against the current
+  state; no-diff rows are valid with a warning and are skipped at commit.
+- The commit **recomputes the diff at commit time** (last-writer-wins, fully
+  audited; the CSV carries no version column — honest limitation, ADR 0013).
+  Each updated asset gets `version+1` and one `asset.updated` audit row with
+  `source: csv_import`.
+
+**Both modes**:
+- **All-or-nothing**: if one row is invalid, the commit changes nothing.
 - The preview **never writes** to the database.
+- Preview tokens sign **mode + file hash** — a create token cannot authorize
+  an update commit.
 - Limits: UTF-8 CSV, max 1 MB, max 1000 data rows.
 
 ## Columns
@@ -74,5 +96,7 @@ created_at, updated_at
 ## Examples
 
 See `sample-data/assets-sample.csv` (5 synthetic rows demonstrating quoted
-values, new reference names, blank optional fields). All sample data is
-fictional.
+values, new reference names, blank optional fields) and
+`sample-data/assets-updates-sample.csv` (4 rows for the update mode: model,
+rename+note, condition, warranty — fill only the columns you want to change).
+All sample data is fictional.

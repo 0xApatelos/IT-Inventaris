@@ -1,11 +1,18 @@
 import { useRef, useState, type ChangeEvent } from "react";
 import { Link } from "react-router-dom";
-import type { ImportCommitResponse, ImportPreviewResponse } from "../api/types";
+import type {
+  ImportCommitResponse,
+  ImportPreviewResponse,
+  ImportUpdateCommitResponse,
+  ImportUpdatePreviewResponse,
+} from "../api/types";
 import { PageIntro } from "../components/PageIntro";
 import { ApiError, api } from "../api/client";
 import { newIdempotencyKey } from "../lib/format";
 
 const MAX_FILE_BYTES = 1_000_000;
+
+type ImportMode = "create" | "update";
 
 function NewMark({ label }: { label: string }) {
   return (
@@ -15,15 +22,36 @@ function NewMark({ label }: { label: string }) {
   );
 }
 
+function modeButtonClass(active: boolean) {
+  return `rounded-md px-3 py-2 text-sm font-medium shadow-sm ${
+    active
+      ? "bg-indigo-600 text-white"
+      : "border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-50"
+  }`;
+}
+
 export default function ImportPage() {
+  const [mode, setMode] = useState<ImportMode>("create");
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
+  const [updatePreview, setUpdatePreview] = useState<ImportUpdatePreviewResponse | null>(null);
   const [result, setResult] = useState<ImportCommitResponse | null>(null);
+  const [updateResult, setUpdateResult] = useState<ImportUpdateCommitResponse | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [committing, setCommitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const commitKeyRef = useRef<string | null>(null);
+
+  function switchMode(next: ImportMode) {
+    if (next === mode) return;
+    setMode(next);
+    setPreview(null);
+    setUpdatePreview(null);
+    setResult(null);
+    setUpdateResult(null);
+    setBanner(null);
+  }
 
   async function downloadTemplate() {
     try {
@@ -44,7 +72,9 @@ export default function ImportPage() {
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     setBanner(null);
     setPreview(null);
+    setUpdatePreview(null);
     setResult(null);
+    setUpdateResult(null);
     const selected = event.target.files?.[0] ?? null;
     if (selected && selected.size > MAX_FILE_BYTES) {
       setBanner("The file is larger than the 1 MB limit.");
@@ -59,15 +89,26 @@ export default function ImportPage() {
     if (!file || previewing) return;
     setBanner(null);
     setPreview(null);
+    setUpdatePreview(null);
     setResult(null);
+    setUpdateResult(null);
     setPreviewing(true);
     try {
-      const response = await api.postRaw<ImportPreviewResponse>(
-        "/api/imports/assets/preview",
-        file,
-        { "Content-Type": "text/csv" },
-      );
-      setPreview(response);
+      if (mode === "create") {
+        const response = await api.postRaw<ImportPreviewResponse>(
+          "/api/imports/assets/preview",
+          file,
+          { "Content-Type": "text/csv" },
+        );
+        setPreview(response);
+      } else {
+        const response = await api.postRaw<ImportUpdatePreviewResponse>(
+          "/api/imports/assets/updates/preview",
+          file,
+          { "Content-Type": "text/csv" },
+        );
+        setUpdatePreview(response);
+      }
     } catch (error) {
       setBanner(
         error instanceof ApiError
@@ -80,26 +121,41 @@ export default function ImportPage() {
   }
 
   async function runCommit() {
-    if (!file || !preview || committing || result) return;
+    if (!file || committing) return;
+    if (mode === "create" && (!preview || result)) return;
+    if (mode === "update" && (!updatePreview || updateResult)) return;
     setBanner(null);
     setCommitting(true);
     commitKeyRef.current = newIdempotencyKey();
     try {
-      const response = await api.postRaw<ImportCommitResponse>(
-        "/api/imports/assets/commit",
-        file,
-        {
-          "Content-Type": "text/csv",
-          "X-Preview-Token": preview.preview_token ?? "",
-          "Idempotency-Key": commitKeyRef.current,
-        },
-      );
-      setResult(response);
+      if (mode === "create") {
+        const response = await api.postRaw<ImportCommitResponse>(
+          "/api/imports/assets/commit",
+          file,
+          {
+            "Content-Type": "text/csv",
+            "X-Preview-Token": preview?.preview_token ?? "",
+            "Idempotency-Key": commitKeyRef.current,
+          },
+        );
+        setResult(response);
+      } else {
+        const response = await api.postRaw<ImportUpdateCommitResponse>(
+          "/api/imports/assets/updates/commit",
+          file,
+          {
+            "Content-Type": "text/csv",
+            "X-Preview-Token": updatePreview?.preview_token ?? "",
+            "Idempotency-Key": commitKeyRef.current,
+          },
+        );
+        setUpdateResult(response);
+      }
     } catch (error) {
       setBanner(
         error instanceof ApiError
           ? `${error.message} (code: ${error.code})`
-          : "Unexpected error while committing. Nothing was imported if the operation failed.",
+          : "Unexpected error while committing. Nothing was changed if the operation failed.",
       );
     } finally {
       setCommitting(false);
@@ -109,18 +165,27 @@ export default function ImportPage() {
   function resetAll() {
     setFile(null);
     setPreview(null);
+    setUpdatePreview(null);
     setResult(null);
+    setUpdateResult(null);
     setBanner(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
-  const hasErrors = (preview?.summary.invalid ?? 0) > 0;
+  const hasErrors =
+    mode === "create"
+      ? (preview?.summary.invalid ?? 0) > 0
+      : (updatePreview?.summary.invalid ?? 0) > 0;
 
   return (
     <div className="space-y-5">
       <PageIntro
         title="Import assets (CSV)"
-        description="Import creates NEW assets only, always with status “available”. The commit is all-or-nothing: if any row is invalid, nothing is imported."
+        description={
+          mode === "create"
+            ? "Import creates NEW assets only, always with status “available”. The commit is all-or-nothing: if any row is invalid, nothing is imported."
+            : "Match rows by asset_tag to update EXISTING assets. Empty cells leave fields unchanged; custodian/status changes and creating locations or custodians are not possible here. The commit is all-or-nothing."
+        }
         actions={
           <button
             type="button"
@@ -131,6 +196,36 @@ export default function ImportPage() {
           </button>
         }
       />
+
+      <section
+        aria-label="Import mode"
+        className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200 bg-white p-4 shadow-sm"
+      >
+        <span className="text-sm font-semibold uppercase tracking-wide text-zinc-500">Mode</span>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            aria-pressed={mode === "create"}
+            onClick={() => switchMode("create")}
+            className={modeButtonClass(mode === "create")}
+          >
+            Create assets
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === "update"}
+            onClick={() => switchMode("update")}
+            className={modeButtonClass(mode === "update")}
+          >
+            Update existing assets
+          </button>
+        </div>
+        <p className="w-full text-xs text-zinc-500">
+          {mode === "create"
+            ? "Rows with a tag that already exists are rejected."
+            : "Rows with a tag that does not exist are rejected. Fill only the columns you want to change."}
+        </p>
+      </section>
 
       {banner ? (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
@@ -172,7 +267,7 @@ export default function ImportPage() {
         </div>
       </section>
 
-      {preview ? (
+      {mode === "create" && preview ? (
         <section className="rounded-lg border border-zinc-200 bg-white p-4 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-500">
@@ -298,7 +393,149 @@ export default function ImportPage() {
         </section>
       ) : null}
 
-      {result ? (
+      {mode === "update" && updatePreview ? (
+        <section className="rounded-lg border border-zinc-200 bg-white p-4 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-500">
+              Step 2 — Review the preview
+            </h2>
+            <p className="text-sm text-zinc-600">
+              <span className="font-semibold text-indigo-700">{updatePreview.summary.update_count}</span>{" "}
+              update(s) ·{" "}
+              <span className="font-semibold text-zinc-600">{updatePreview.summary.no_change_count}</span>{" "}
+              no-change ·{" "}
+              <span className="font-semibold text-emerald-700">{updatePreview.summary.valid}</span>{" "}
+              valid ·{" "}
+              <span className="font-semibold text-red-700">{updatePreview.summary.invalid}</span>{" "}
+              invalid · {updatePreview.summary.warning_count} warning(s)
+            </p>
+          </div>
+          <p className="mt-1 text-sm text-zinc-600">
+            The preview does NOT write to the database. The diff shown here is recomputed against
+            the current data at commit time; each updated asset gets one audit row
+            (asset.updated, source csv_import).
+          </p>
+
+          <div className="mt-3 max-h-96 overflow-auto rounded-md border border-zinc-200">
+            <table className="w-full min-w-[720px] text-left text-sm">
+              <thead className="sticky top-0 bg-zinc-50 text-xs uppercase tracking-wide text-zinc-500">
+                <tr>
+                  <th scope="col" className="px-2 py-1.5">Row</th>
+                  <th scope="col" className="px-2 py-1.5">Result</th>
+                  <th scope="col" className="px-2 py-1.5">Tag</th>
+                  <th scope="col" className="px-2 py-1.5">Action</th>
+                  <th scope="col" className="px-2 py-1.5">Changes</th>
+                  <th scope="col" className="px-2 py-1.5">Problems</th>
+                </tr>
+              </thead>
+              <tbody>
+                {updatePreview.rows.map((row) => (
+                  <tr
+                    key={row.row_number}
+                    className={`border-t ${
+                      row.result === "invalid" ? "bg-red-50/60" : "border-zinc-200"
+                    }`}
+                  >
+                    <td className="px-2 py-1.5 font-mono text-xs text-zinc-500">
+                      {row.row_number}
+                    </td>
+                    <td className="px-2 py-1.5">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
+                          row.result === "valid"
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                            : "border-red-300 bg-red-100 text-red-800"
+                        }`}
+                      >
+                        {row.result === "valid" ? "Valid" : "Invalid"}
+                      </span>
+                    </td>
+                    <td className="px-2 py-1.5 font-mono">{row.asset_tag}</td>
+                    <td className="px-2 py-1.5">
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
+                          row.action === "update"
+                            ? "border-indigo-200 bg-indigo-50 text-indigo-800"
+                            : "border-zinc-200 bg-zinc-50 text-zinc-600"
+                        }`}
+                      >
+                        {row.action === "update" ? "update" : "no change"}
+                      </span>
+                    </td>
+                    <td className="px-2 py-1.5 text-xs text-zinc-700">
+                      {row.changes.length > 0 ? (
+                        <ul className="space-y-0.5">
+                          {row.changes.map((change) => (
+                            <li key={change.field} className="font-mono">
+                              {change.field}:{" "}
+                              <span className="text-zinc-500">
+                                {change.from === null ? "empty" : change.from}
+                              </span>{" "}
+                              → <span className="font-medium">{change.to}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 text-xs">
+                      {row.errors.length > 0 ? (
+                        <ul className="list-disc pl-4 text-red-700">
+                          {row.errors.map((error) => (
+                            <li key={error}>{error}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      {row.warnings.map((warning) => (
+                        <p key={warning} className="text-amber-800">
+                          ⚠ {warning}
+                        </p>
+                      ))}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {updatePreview.rows_truncated ? (
+            <p className="mt-2 text-xs text-zinc-500">
+              Showing the first {updatePreview.rows.length} of {updatePreview.summary.total_rows}{" "}
+              rows.
+            </p>
+          ) : null}
+
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={runCommit}
+              disabled={hasErrors || committing || Boolean(updateResult)}
+              title={
+                hasErrors
+                  ? "Fix the invalid rows first — commit is all-or-nothing"
+                  : "Applies every valid row in one transaction"
+              }
+              className="rounded-md bg-emerald-700 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {committing ? "Committing…" : "Commit import"}
+            </button>
+            <button
+              type="button"
+              onClick={resetAll}
+              className="rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm font-medium text-zinc-700 shadow-sm hover:bg-zinc-50"
+            >
+              {updateResult ? "Import another file" : "Discard"}
+            </button>
+            {hasErrors ? (
+              <span className="text-sm text-red-700">
+                Commit is disabled while rows are invalid (all-or-nothing policy).
+              </span>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {mode === "create" && result ? (
         <section
           role="status"
           className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900"
@@ -318,8 +555,35 @@ export default function ImportPage() {
         </section>
       ) : null}
 
+      {mode === "update" && updateResult ? (
+        <section
+          role="status"
+          className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900"
+        >
+          <p className="font-semibold">Update committed.</p>
+          <p className="mt-1">
+            Updated {updateResult.updated_assets} asset(s); {updateResult.unchanged_rows} row(s)
+            needed no changes and were skipped. All changes landed in a single transaction; each
+            updated asset has one asset.updated audit row. A retry with the same file and key is a
+            no-op (idempotent).
+          </p>
+          <p className="mt-1">
+            <Link to="/assets" className="underline">
+              Go to assets
+            </Link>{" "}
+            or{" "}
+            <Link to="/audit" className="underline">
+              review the audit trail
+            </Link>
+            .
+          </p>
+        </section>
+      ) : null}
+
       <p className="text-xs text-zinc-500">
-        Import cannot change existing assets, create assignments, or import retired devices.
+        {mode === "create"
+          ? "Import cannot change existing assets, create assignments, or import retired devices."
+          : "Updates cannot change the custodian or status (use the workflows), create locations or custodians, or modify retired assets."}
       </p>
     </div>
   );

@@ -8,6 +8,7 @@ from app.models.history import AssignmentHistory
 from app.models.idempotency import IdempotencyKey
 from app.models.location import Location
 from app.models.maintenance import MaintenanceRecord
+from app.models.operator import Operator
 from app.models.status_history import AssetStatusHistory
 
 __all__ = [
@@ -20,5 +21,6 @@ __all__ = [
     "IdempotencyKey",
     "Location",
     "MaintenanceRecord",
+    "Operator",
     "TimestampMixin",
 ]

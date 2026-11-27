@@ -150,3 +150,37 @@ class MaintenanceCancelPayload(BaseModel):
     @classmethod
     def _reason(cls, v: object) -> str:
         return _clean_reason(v)
+
+
+class BulkTransferPayload(BaseModel):
+    """Move many assets to one target custodian in a single operation (ADR 0015).
+
+    `asset_ids` are explicit (the user selects rows); the cap keeps the
+    batch reviewable. Semantics per asset mirror the single transfer: assets
+    that cannot transfer are SKIPPED with a reason, never silently dropped.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    asset_ids: list[int] = Field(min_length=1, max_length=100)
+    target_custodian_id: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("asset_ids", mode="before")
+    @classmethod
+    def _validate_ids(cls, v: object) -> object:
+        if not isinstance(v, list):
+            raise ValueError("asset_ids must be a list of asset ids")
+        ids: list[int] = []
+        for item in v:
+            if not isinstance(item, int) or isinstance(item, bool) or item < 1:
+                raise ValueError("asset_ids must be positive integers")
+            ids.append(item)
+        if len(set(ids)) != len(ids):
+            raise ValueError("asset_ids must not contain duplicates")
+        return ids
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _reason(cls, v: object) -> str:
+        return _clean_reason(v)

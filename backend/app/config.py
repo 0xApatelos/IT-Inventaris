@@ -30,6 +30,9 @@ class Settings:
     # CSV import limits (ADR 0010).
     max_import_bytes: int = 1_000_000
     max_import_rows: int = 1000
+    # Operator session lifetime in hours (ADR 0014). Restarting the backend
+    # invalidates sessions regardless of this value (per-process secret).
+    session_ttl_hours: int = 12
 
 
 def _env_int(name: str, default: int) -> int:
@@ -53,4 +56,5 @@ def load_settings() -> Settings:
         operator_label=operator_label[:120],
         max_import_bytes=_env_int("APP_MAX_IMPORT_BYTES", 1_000_000),
         max_import_rows=_env_int("APP_MAX_IMPORT_ROWS", 1000),
+        session_ttl_hours=max(1, _env_int("APP_SESSION_TTL_HOURS", 12)),
     )

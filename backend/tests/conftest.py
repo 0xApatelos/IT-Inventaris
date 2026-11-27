@@ -182,9 +182,9 @@ def csv_row(
     return buffer.getvalue().rstrip("\n")
 
 
-def preview_csv(client, content: bytes):
+def preview_csv(client, content: bytes, *, path: str = "/api/imports/assets/preview"):
     return client.post(
-        "/api/imports/assets/preview",
+        path,
         content=content,
         headers={"Content-Type": "text/csv"},
     )

@@ -88,7 +88,35 @@ Production build (typecheck + build):
 npm run build
 ```
 
-## 3. Tests
+## 3. Operator account (authentication, ADR 0014)
+
+The app starts in **bootstrap mode**: reads and writes are open and the audit
+actor is the generic `local-operator` label. Create the first operator to
+switch it to **enforced mode**, where WRITE endpoints require sign-in
+(reads stay open; the loopback bind stays the visibility boundary):
+
+```bash
+cd backend
+python3 scripts/create_operator.py --username raka --display-name "Raka R. Fayanto"
+# prompts for the password (min 8 chars) — or non-interactive:
+printf 'your-password\n' | python3 scripts/create_operator.py --username raka --password-stdin
+
+# reset a forgotten password:
+printf 'new-password\n' | python3 scripts/create_operator.py --username raka --reset --password-stdin
+```
+
+Notes:
+
+- passwords are hashed (scrypt, salted) and never stored or logged in
+  plaintext; passwords are never accepted as command-line arguments (visible
+  in process listings);
+- each successful login is audited (`auth.login`); CLI actions are audited
+  with the actor `cli`;
+- restarting the backend signs everyone out (per-process signing secret) —
+  just log in again;
+- `APP_SESSION_TTL_HOURS` (default 12) controls the session cookie lifetime.
+
+## 4. Tests
 
 Backend tests always create throwaway SQLite databases in a temp directory —
 they never touch `backend/data/app.db`.
@@ -136,7 +164,7 @@ cd backend
 python3 scripts/capture_evidence.py    # writes docs/evidence/demo-*.png
 ```
 
-## 4. Backup & restore (SQLite)
+## 5. Backup & restore (SQLite)
 
 Backup while no writer is active (single-operator, so usually trivially true):
 
@@ -159,7 +187,7 @@ main file only after the server has stopped, or use the `.backup` command.
 project will never do this automatically; if you want a fresh start, delete it
 yourself after confirming you have no data you need.
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Cause & fix |
 |---|---|
@@ -169,7 +197,7 @@ yourself after confirming you have no data you need.
 | Frontend shows "Cannot reach the server" | The backend isn't running on 127.0.0.1:8000, or you opened the built `dist/` directly without a proxy. |
 | Port already in use | Change `--port` for uvicorn and the proxy target in `frontend/vite.config.ts` accordingly. |
 
-## 6. Running in the Arena sandbox (notes)
+## 7. Running in the Arena sandbox (notes)
 
 Installed packages (`pip` site-packages, `node_modules`) are not persisted
 between sandbox sessions — only workspace files are. Re-run:

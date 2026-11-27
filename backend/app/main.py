@@ -1,8 +1,9 @@
 """Application factory.
 
-Security posture (MVP, documented): this is a local single-operator
-application without authentication. Run uvicorn bound to the loopback
-interface only. It is NOT hardened for public or LAN exposure.
+Security posture (ADR 0014): a local single-operator application. Operator
+accounts are provisioned through the CLI; once one exists, WRITE endpoints
+require a signed session cookie (reads stay open, and the loopback bind
+remains the primary boundary). It is NOT hardened for public or LAN exposure.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import (
     assets_router,
+    audit_router,
+    auth_router,
     custodians_router,
     exports_router,
     imports_router,
@@ -32,6 +35,7 @@ from app.api import (
 from app.config import Settings, load_settings
 from app.database import make_engine, make_session_factory
 from app.errors import BusinessError
+from app.services import auth_service
 
 logger = logging.getLogger("it_asset_tracker")
 
@@ -66,7 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.1.0",
         description=(
             "Local single-operator IT asset & maintenance inventory (MVP). "
-            "No authentication; bind to loopback only."
+            "Operator login via the CLI-provisioned account; bind to loopback only."
         ),
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
@@ -85,11 +89,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(imports_router)
     app.include_router(exports_router)
     app.include_router(overview_router)
+    app.include_router(audit_router)
+    app.include_router(auth_router)
 
-    # Per-process secret for signing import preview tokens (ADR 0010). It is
-    # random, never persisted or logged; a restart invalidates outstanding
-    # preview tokens (run the preview again).
+    # Per-process secrets (never persisted or logged): one signs import
+    # preview tokens (ADR 0010), the other signs operator session cookies
+    # (ADR 0014). A restart invalidates both — run the preview / log in again.
     app.state.preview_secret = secrets.token_hex(32)
+    app.state.session_secret = secrets.token_hex(32)
+
+    @app.middleware("http")
+    async def enforce_write_auth(request: Request, call_next):  # noqa: ANN202
+        """Writes need a verified operator once one exists (ADR 0014).
+
+        - /api/auth/* is always reachable (login must work, logout always
+          succeeds); reads are open by design (loopback is the boundary).
+        - Zero operators in the database = bootstrap mode: writes stay open
+          with the fallback actor label so a fresh install is not locked out.
+        """
+        if (
+            request.method in {"POST", "PATCH", "PUT", "DELETE"}
+            and request.url.path.startswith("/api/")
+            and not request.url.path.startswith("/api/auth/")
+        ):
+            with request.app.state.session_factory() as session:
+                enforced = auth_service.operator_count(session) > 0
+                username = auth_service.verify_session_token(
+                    request.cookies.get(auth_service.SESSION_COOKIE_NAME),
+                    request.app.state.session_secret,
+                )
+            if enforced and username is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "code": "unauthenticated",
+                            "message": "Sign in to make changes.",
+                        }
+                    },
+                )
+            # The verified username (or the bootstrap fallback) becomes the
+            # audit actor for this request.
+            request.state.actor_label = username or request.app.state.settings.operator_label
+        return await call_next(request)
 
     @app.middleware("http")
     async def add_request_id(request: Request, call_next):  # noqa: ANN202

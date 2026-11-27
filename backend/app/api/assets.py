@@ -10,6 +10,7 @@ from app.api.deps import get_actor_label, get_db, get_request_id
 from app.schemas.asset import AssetCondition, AssetCreate, AssetStatus, AssetUpdate
 from app.schemas.workflow import (
     AssignPayload,
+    BulkTransferPayload,
     MaintenanceCreatePayload,
     RetirePayload,
     ReturnPayload,
@@ -142,6 +143,44 @@ def assign_asset(
 
     body, status, replayed = idempotency_service.execute_idempotent(
         session, key=key, endpoint=endpoint, payload=payload.model_dump(), produce=produce
+    )
+    return _idempotent_response(body, status, replayed)
+
+
+@router.post("/bulk-transfer")
+def bulk_transfer_assets(
+    payload: BulkTransferPayload,
+    request: Request,
+    session: Session = Depends(get_db),
+) -> JSONResponse:
+    """Move many assets to one target custodian in one audited transaction.
+
+    Semantics per asset mirror the single transfer; assets that cannot
+    transfer are skipped with an explicit reason. Retry-safe via the
+    Idempotency-Key (the whole batch is one operation, ADR 0015).
+    """
+    key = idempotency_service.extract_idempotency_key(request)
+    endpoint = "POST /api/assets/bulk-transfer"
+    canonical = {
+        # Sorted so the same selection under any order replays, not re-runs.
+        "asset_ids": sorted(payload.asset_ids),
+        "target_custodian_id": payload.target_custodian_id,
+        "reason": payload.reason,
+    }
+
+    def produce(s: Session) -> tuple[int, dict]:
+        body = workflow_service.bulk_transfer(
+            s,
+            asset_ids=payload.asset_ids,
+            target_custodian_id=payload.target_custodian_id,
+            reason=payload.reason,
+            request_id=get_request_id(request),
+            actor_label=get_actor_label(request),
+        )
+        return 200, body
+
+    body, status, replayed = idempotency_service.execute_idempotent(
+        session, key=key, endpoint=endpoint, payload=canonical, produce=produce
     )
     return _idempotent_response(body, status, replayed)
 

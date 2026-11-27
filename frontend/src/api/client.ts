@@ -80,6 +80,16 @@ async function request<T>(
     const fieldErrors = Array.isArray(rawFieldErrors)
       ? (rawFieldErrors as FieldError[])
       : [];
+    // A write was rejected because no operator is signed in (ADR 0014).
+    // Tell the app so it can show the login page — except for the auth
+    // endpoints themselves, which handle their own errors.
+    if (
+      response.status === 401 &&
+      envelope?.code === "unauthenticated" &&
+      !path.startsWith("/api/auth/")
+    ) {
+      window.dispatchEvent(new CustomEvent("auth:unauthenticated"));
+    }
     throw new ApiError(
       response.status,
       typeof envelope?.code === "string" ? envelope.code : "http_error",

@@ -26,6 +26,14 @@ def get_request_id(request: Request) -> str:
 
 
 def get_actor_label(request: Request) -> str:
-    """Display-only operator label for audit rows (not an authenticated
-    identity — see ADR 0009)."""
+    """The operator label for audit rows.
+
+    Priority: the verified session username set by the auth middleware
+    (request.state.actor_label, ADR 0014); otherwise the configured display
+    label (bootstrap mode). A label is only a verified identity when it came
+    from the signed session cookie.
+    """
+    from_state = getattr(request.state, "actor_label", None)
+    if from_state:
+        return from_state
     return getattr(request.app.state.settings, "operator_label", "local-operator")

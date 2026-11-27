@@ -199,3 +199,91 @@ export interface ImportCommitResponse {
   asset_ids: number[];
   file_sha256: string;
 }
+
+export interface ImportUpdateChange {
+  field: string;
+  from: string | null;
+  to: string;
+}
+
+export interface ImportUpdateRowPreview {
+  row_number: number;
+  result: "valid" | "invalid";
+  errors: string[];
+  warnings: string[];
+  asset_tag: string;
+  action: "update" | "none";
+  changes: ImportUpdateChange[];
+}
+
+export interface ImportUpdatePreviewResponse {
+  summary: {
+    total_rows: number;
+    valid: number;
+    invalid: number;
+    warning_count: number;
+    update_count: number;
+    no_change_count: number;
+  };
+  rows: ImportUpdateRowPreview[];
+  rows_truncated: boolean;
+  preview_token: string | null;
+  file_sha256: string;
+}
+
+export interface ImportUpdateCommitResponse {
+  updated_assets: number;
+  unchanged_rows: number;
+  asset_ids: number[];
+  file_sha256: string;
+}
+
+export type AuditEntityType = "asset" | "location" | "custodian" | "maintenance" | "operator";
+
+export interface AuthStatus {
+  mode: "bootstrap" | "enforced";
+  authenticated: boolean;
+  username: string | null;
+  display_name: string | null;
+}
+
+export interface BulkTransferItem {
+  asset_id: number;
+  asset_tag: string;
+  previous_custodian_id: number;
+  new_custodian_id: number;
+}
+
+export interface BulkTransferSkipped {
+  asset_id: number;
+  asset_tag: string;
+  reason: string;
+}
+
+export interface BulkTransferResult {
+  requested_count: number;
+  transferred_count: number;
+  skipped_count: number;
+  transferred: BulkTransferItem[];
+  skipped: BulkTransferSkipped[];
+  target_custodian_id: number;
+  reason: string;
+}
+
+export type AuditAction =
+  | "asset.created"
+  | "asset.updated"
+  | "asset.imported"
+  | "asset.assign"
+  | "asset.transfer"
+  | "asset.return"
+  | "asset.retire"
+  | "asset.status_changed"
+  | "maintenance.created"
+  | "maintenance.started"
+  | "maintenance.completed"
+  | "maintenance.cancelled"
+  | "location.created"
+  | "location.updated"
+  | "custodian.created"
+  | "custodian.updated";

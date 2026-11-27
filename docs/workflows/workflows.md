@@ -1,7 +1,27 @@
 # Operational workflows reference
 
 This page is the operator-facing summary of the rules the application
-enforces. The authoritative implementation notes live in ADR 0007–0009.
+enforces. The authoritative implementation notes live in ADR 0007–0009
+(and ADR 0015 for the bulk transfer).
+
+## Bulk transfer (v2, ADR 0015)
+
+`POST /api/assets/bulk-transfer` moves many assets to ONE target custodian
+in a single transaction, guarded by an `Idempotency-Key`.
+
+- Body: `{"asset_ids": [1..100 unique], "target_custodian_id", "reason"}`.
+- Hard failures (unknown assets `unknown_assets`, inactive target
+  `inactive_custodian`) reject the whole call before any write.
+- Per asset the single-transfer rules apply; non-transferable assets are
+  **skipped with a reason** (retired / under maintenance / no custodian /
+  already at target) while everything else transfers with a history row and
+  an `asset.transfer` audit event sharing the request id.
+- Same selection + same key = replay (even in a different row order — the
+  canonical payload sorts the ids). New key + same selection = a new
+  operation that reports all-skips.
+- UI: select rows in the asset list (page-scoped selection) →
+  "Transfer selected…" → target + reason → the modal shows per-asset
+  outcomes and refreshes the list.
 
 ## Status × condition
 

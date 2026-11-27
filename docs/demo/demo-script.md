@@ -21,7 +21,10 @@ cd frontend && npm install && npm run dev
 
 Optional reset to a clean demo: stop the backend, delete `backend/data/app.db`
 (after confirming you do not need it), then `alembic upgrade head` +
-`scripts/seed_demo.py` again.
+`scripts/seed_demo.py` again. To demo authentication (v2), create an operator
+first — `python scripts/create_operator.py --username demo` — and mention
+honestly: "single operator account; writes require sign-in, reads stay open,
+the loopback bind is still the main boundary."
 
 ---
 
@@ -46,6 +49,10 @@ Optional reset to a clean demo: stop the backend, delete `backend/data/app.db`
   tabs (assignments / status / maintenance / audit).
 - Point at the audit tab and say: "application-level trail, not anti-tamper;
   actor label is a display label because there is no authentication yet."
+- Then open the **Audit** page (`/audit`): the same events across ALL
+  entities, filterable by entity type and action, newest first. Good line:
+  "every workflow step wrote its audit row in the same transaction as the
+  change — this page is that ledger."
 
 ## 3. One full workflow (3 minutes) — the core story
 
@@ -63,6 +70,11 @@ While it runs, mention: every step is one database transaction — asset change,
 history rows, and audit rows commit together or not at all; retries are safe
 because every workflow call carries an idempotency key.
 
+Bulk version (v2): in the asset list, tick two rows → "Transfer selected…" →
+target + reason → one audited batch moves both, with per-asset skip reasons
+for anything not transferable. Good line: "offboarding six devices is one
+operation, fully audited, retry-safe."
+
 ## 4. CSV import preview (1–2 minutes) — demo-05
 
 - Download the template (or use `sample-data/assets-sample.csv`).
@@ -72,11 +84,21 @@ because every workflow call carries an idempotency key.
   a no-op (idempotent). State clearly: import only creates NEW assets, it
   never changes existing ones.
 
-## 5. Tests & honesty (1 minute)
+## 5. Authentication & audit (v2, 1 minute)
 
-- ~150 behavioral tests: backend (pytest, throwaway DBs, real migrations) and
-  frontend (Vitest), plus one Playwright E2E lifecycle run with screenshots
-  committed under `docs/evidence/`.
+- If an operator exists: point at the header chip + Sign out, then show that
+  a signed-out write attempt redirects to `/login`.
+- Line to say: "every audited change now carries a signed-in identity — the
+  audit page shows who did what, when, and with which request id."
+- Be explicit about the boundary: reads are open and the backend binds to
+  loopback only; a public deployment needs TLS, role separation, rate
+  limiting, and session revocation (recorded in the roadmap).
+
+## 6. Tests & honesty (1 minute)
+
+- ~200 behavioral tests: backend (pytest, throwaway DBs, real migrations) and
+  frontend (Vitest), plus Playwright E2E lifecycle runs (with screenshots
+  committed under `docs/evidence/`), including a signed-in flow.
 - Trade-offs to name proactively: SQLite single-writer; no auth by scope;
   audit not anti-tamper; no notifications — follow-ups are lists in the app.
 

@@ -526,3 +526,114 @@ def count_active_maintenance(session: Session, asset_id: int) -> int:
         )
         or 0
     )
+
+
+# --------------------------------------------------------- bulk transfer (0015)
+
+
+def _bulk_skip_reason(asset: Asset, target_custodian_id: int) -> str | None:
+    """Mirror the single-transfer preconditions; None means "can transfer"."""
+    if asset.status == "retired":
+        return "Retired assets are read-only."
+    if asset.status == "under_maintenance":
+        return "Assignment operations are frozen while the asset is under maintenance."
+    if asset.custodian_id is None:
+        return "This asset has no custodian to transfer from. Use assign instead."
+    if asset.custodian_id == target_custodian_id:
+        return "Already assigned to the target custodian."
+    return None
+
+
+def bulk_transfer(
+    session: Session,
+    *,
+    asset_ids: list[int],
+    target_custodian_id: int,
+    reason: str,
+    request_id: str,
+    actor_label: str,
+) -> dict:
+    """Move many assets to one target custodian in ONE transaction (ADR 0015).
+
+    All-or-nothing on hard failures (unknown assets / inactive target are
+    rejected BEFORE any write); assets that cannot transfer are SKIPPED with
+    an explicit reason. Every transferred asset gets an assignment-history
+    row and an `asset.transfer` audit event sharing this request_id — the
+    existing audit action keeps the ADR 0012 contract unchanged.
+    """
+    validate_active_custodian(session, target_custodian_id)
+
+    assets = session.scalars(select(Asset).where(Asset.id.in_(asset_ids))).all()
+    by_id = {asset.id: asset for asset in assets}
+    missing = sorted(set(asset_ids) - set(by_id))
+    if missing:
+        raise BusinessError(
+            "unknown_assets",
+            "Some of the selected assets do not exist; nothing was transferred.",
+            422,
+            {"missing_asset_ids": missing},
+        )
+
+    transferred: list[dict] = []
+    skipped: list[dict] = []
+    for asset_id in sorted(asset_ids):
+        asset = by_id[asset_id]
+        skip_reason = _bulk_skip_reason(asset, target_custodian_id)
+        if skip_reason is not None:
+            skipped.append(
+                {
+                    "asset_id": asset.id,
+                    "asset_tag": asset.asset_tag,
+                    "reason": skip_reason,
+                }
+            )
+            continue
+
+        previous_custodian_id = asset.custodian_id
+        apply_asset_state(
+            session,
+            asset_id=asset.id,
+            expected_version=asset.version,
+            expected_status=asset.status,
+            expected_custodian_id=previous_custodian_id,
+            new_status=asset.status,  # transfer keeps the operational status
+            new_custodian_id=target_custodian_id,
+        )
+        row = AssignmentHistory(
+            asset_id=asset.id,
+            operation="transfer",
+            previous_custodian_id=previous_custodian_id,
+            new_custodian_id=target_custodian_id,
+            reason=reason,
+            changed_at=utcnow(),
+        )
+        session.add(row)
+        audit_service.record_event(
+            session,
+            entity_type="asset",
+            entity_id=asset.id,
+            action="asset.transfer",
+            before={"custodian_id": previous_custodian_id, "status": asset.status},
+            after={"custodian_id": target_custodian_id, "status": asset.status},
+            request_id=request_id,
+            actor_label=actor_label,
+        )
+        transferred.append(
+            {
+                "asset_id": asset.id,
+                "asset_tag": asset.asset_tag,
+                "previous_custodian_id": previous_custodian_id,
+                "new_custodian_id": target_custodian_id,
+            }
+        )
+
+    session.flush()
+    return {
+        "requested_count": len(asset_ids),
+        "transferred_count": len(transferred),
+        "skipped_count": len(skipped),
+        "transferred": transferred,
+        "skipped": skipped,
+        "target_custodian_id": target_custodian_id,
+        "reason": reason,
+    }

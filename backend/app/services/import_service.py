@@ -5,16 +5,23 @@ text/csv) instead of multipart/form-data. This keeps the dependency set
 minimal (no python-multipart) and makes preview/commit symmetric: both
 endpoints receive the exact bytes, which is what the preview token signs.
 
-Policy (owner decision, ADR 0001/0010):
-- Import creates NEW assets only, always with status 'available'. Status
-  changes, assignments, and retirement cannot be imported.
-- Unknown Location/Custodian names are auto-created and flagged as 'new' in
-  the preview (all-or-nothing commit).
-- Preview NEVER writes to the database.
-- Commit re-parses and re-validates everything, verifies the preview token
-  signature against the received bytes, and inserts in ONE transaction. If
-  the database changed between preview and commit (e.g. a duplicate asset
-  tag appeared), the whole commit is rejected with a clean rollback.
+Two modes (ADR 0010 for create, ADR 0013 for update):
+
+- CREATE (`/api/imports/assets/preview|commit`): creates NEW assets, always
+  with status 'available'. Unknown Location/Custodian names are auto-created
+  and flagged 'new' in the preview. An existing tag is an error.
+- UPDATE (`/api/imports/assets/updates/preview|commit`): updates EXISTING
+  assets matched by asset_tag. Empty cell = leave the field unchanged; there
+  is no clearing. Mirrors the PATCH rules (ADR 0001/0013): status, and
+  custodian changes are workflow-only and rejected; locations are referenced
+  by name but never created; retired assets are read-only. No auto-creation
+  of reference data happens in update mode.
+
+Common policy: preview NEVER writes; commit re-parses and re-validates
+against the CURRENT database, verifies the scope-bound preview token, and
+runs in ONE all-or-nothing transaction (constraint violation → full rollback
+→ 409 import_conflict). Preview tokens sign mode + file hash, so a create
+token cannot authorize an update commit.
 """
 
 from __future__ import annotations
@@ -29,7 +36,7 @@ from datetime import date
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.errors import BusinessError
 from app.models import Asset, Custodian, Location
@@ -40,6 +47,7 @@ from app.text_utils import (
     collapse_whitespace,
     normalize_asset_tag,
 )
+from app.time_utils import utcnow
 
 TEMPLATE_COLUMNS = [
     "asset_tag",
@@ -86,6 +94,8 @@ class ImportRow:
     data: dict | None = None
     location_action: str = "none"  # existing | new | none
     custodian_action: str = "none"  # existing | new | none
+    # Update mode only: display diff entries [{"field", "from", "to"}].
+    changes: list[dict] = field(default_factory=list)
 
     @property
     def valid(self) -> bool:
@@ -101,6 +111,7 @@ class ImportPlan:
     valid_rows: list[dict]
     new_location_names: list[str]
     new_custodian_names: list[str]
+    mode: str = "create"  # create | update
 
 
 # -------------------------------------------------------------------- parse
@@ -373,13 +384,22 @@ def _validate_row(
 # -------------------------------------------------------------------- token
 
 
-def sign_preview_token(file_sha256: str, secret: str) -> str:
-    signature = hmac.new(secret.encode(), file_sha256.encode(), hashlib.sha256).hexdigest()
+def sign_preview_token(file_sha256: str, secret: str, scope: str = "create") -> str:
+    """Sign the file hash for one import mode ("create" | "update").
+
+    The scope is part of the signed material, so a token from a create-preview
+    can never authorize an update-commit for the same bytes (and vice versa).
+    """
+    signature = hmac.new(
+        secret.encode(), f"{scope}:{file_sha256}".encode(), hashlib.sha256
+    ).hexdigest()
     return f"v1:{file_sha256}:{signature}"
 
 
-def verify_preview_token(token: str | None, file_sha256: str, secret: str) -> None:
-    expected = sign_preview_token(file_sha256, secret)
+def verify_preview_token(
+    token: str | None, file_sha256: str, secret: str, scope: str = "create"
+) -> None:
+    expected = sign_preview_token(file_sha256, secret, scope)
     if not token:
         raise BusinessError(
             "preview_token_required",
@@ -549,5 +569,367 @@ def execute_import(
         "created_locations": len(location_ids),
         "created_custodians": len(custodian_ids),
         "asset_ids": asset_ids,
+        "file_sha256": plan.file_sha256,
+    }
+
+
+# ------------------------------------------------------- update mode (0013)
+
+UPDATE_DISPLAY_FIELDS = {
+    "name": "name",
+    "category": "category",
+    "manufacturer": "manufacturer",
+    "model": "model",
+    "serial_number": "serial_number",
+    "specifications": "specifications",
+    "location_id": "location",
+    "condition": "condition",
+    "purchase_date": "purchase_date",
+    "warranty_expires_on": "warranty_expires_on",
+    "next_maintenance_due_on": "next_maintenance_due_on",
+    "notes": "notes",
+}
+
+
+def _validate_update_row(
+    session: Session,
+    values: dict[str, str],
+    row: ImportRow,
+    seen_tags: dict[str, int],
+    seen_serials: set[str],
+) -> None:
+    """Validate one row of an UPDATE import against the CURRENT asset state.
+
+    An empty cell means "leave unchanged" — there is no clearing via CSV
+    (clear a field through the asset edit form if needed). The computed diff
+    lands in row.changes / row.data only when the row is fully valid.
+    """
+    errors = row.errors
+
+    tag_raw = values.get("asset_tag", "")
+    tag = normalize_asset_tag(tag_raw) if tag_raw else ""
+    if not tag:
+        errors.append("asset_tag: is required.")
+    elif not ASSET_TAG_RE.match(tag):
+        errors.append(
+            "asset_tag: only letters, digits, single spaces, dots, dashes, "
+            "underscores and slashes are allowed (max 64 characters)."
+        )
+    elif tag in seen_tags:
+        errors.append(f"asset_tag: duplicate within the file (first used at row {seen_tags[tag]}).")
+    else:
+        seen_tags[tag] = row.row_number
+    if not tag or not ASSET_TAG_RE.match(tag):
+        return  # nothing else can be checked without a usable tag
+
+    asset = session.scalars(
+        select(Asset)
+        .options(joinedload(Asset.location), joinedload(Asset.custodian))
+        .where(Asset.asset_tag == tag)
+    ).first()
+    if asset is None:
+        errors.append(
+            "asset_tag: no asset with this tag exists; the update mode cannot "
+            "create assets (use the create mode for that)."
+        )
+        return
+    if asset.status == "retired":
+        errors.append("asset_tag: this asset is retired; retired assets are read-only.")
+        return
+
+    changes: list[dict] = []
+    values_by_attr: dict[str, object] = {}
+    previous_by_attr: dict[str, object] = {}
+
+    def add_change(
+        attr: str, old: object, new: object, display_from: object, display_to: object
+    ) -> None:
+        changes.append(
+            {"field": UPDATE_DISPLAY_FIELDS[attr], "from": display_from, "to": display_to}
+        )
+        values_by_attr[attr] = new
+        previous_by_attr[attr] = old
+
+    # --- required text (optional CELLS: empty = unchanged) ------------------
+    name = collapse_whitespace(values.get("name", ""))
+    if name:
+        if len(name) > FIELD_LIMITS["name"]:
+            errors.append(f"name: keep it at {FIELD_LIMITS['name']} characters or fewer.")
+        elif name != asset.name:
+            add_change("name", asset.name, name, asset.name, name)
+
+    category = collapse_whitespace(values.get("category", ""))
+    if category:
+        if len(category) > FIELD_LIMITS["category"]:
+            errors.append(f"category: keep it at {FIELD_LIMITS['category']} characters or fewer.")
+        elif category != asset.category:
+            add_change("category", asset.category, category, asset.category, category)
+
+    # --- optional text ------------------------------------------------------
+    for field_name in ("manufacturer", "model", "specifications", "notes"):
+        value = clean_optional_text(values.get(field_name))
+        if value is not None and len(value) > FIELD_LIMITS[field_name]:
+            errors.append(
+                f"{field_name}: keep it at {FIELD_LIMITS[field_name]} characters or fewer."
+            )
+        elif value is not None and value != getattr(asset, field_name):
+            add_change(
+                field_name, getattr(asset, field_name), value, getattr(asset, field_name), value
+            )
+
+    serial = clean_optional_text(values.get("serial_number"))
+    if serial:
+        if len(serial) > FIELD_LIMITS["serial_number"]:
+            errors.append(
+                f"serial_number: keep it at {FIELD_LIMITS['serial_number']} characters or fewer."
+            )
+        elif serial != (asset.serial_number or None):
+            owner = session.scalar(
+                select(Asset.asset_tag).where(Asset.serial_number == serial, Asset.asset_tag != tag)
+            )
+            if owner is not None:
+                errors.append(f"serial_number: this serial already belongs to asset {owner}.")
+            else:
+                add_change(
+                    "serial_number", asset.serial_number, serial, asset.serial_number, serial
+                )
+        if serial and serial.lower() in seen_serials:
+            row.warnings.append("serial_number: this serial appears more than once in the file.")
+        if serial:
+            seen_serials.add(serial.lower())
+
+    # --- condition ----------------------------------------------------------
+    condition_raw = clean_optional_text(values.get("condition"))
+    if condition_raw:
+        condition = condition_raw.lower()
+        if condition not in CONDITION_VALUES:
+            errors.append(f"condition: '{condition_raw}' is not one of good/fair/poor/unknown.")
+        elif condition != asset.condition:
+            add_change("condition", asset.condition, condition, asset.condition, condition)
+
+    # --- dates (effective pair check mixes provided + current values) -------
+    provided_purchase: date | None = None
+    provided_warranty: date | None = None
+    provided_due: date | None = None
+    if values.get("purchase_date", "").strip():
+        provided_purchase = _parse_date(values["purchase_date"].strip(), "purchase_date", errors)
+    if values.get("warranty_expires_on", "").strip():
+        provided_warranty = _parse_date(
+            values["warranty_expires_on"].strip(), "warranty_expires_on", errors
+        )
+    if values.get("next_maintenance_due_on", "").strip():
+        provided_due = _parse_date(
+            values["next_maintenance_due_on"].strip(), "next_maintenance_due_on", errors
+        )
+    if not errors:
+        effective_purchase = provided_purchase if provided_purchase else asset.purchase_date
+        effective_warranty = provided_warranty if provided_warranty else asset.warranty_expires_on
+        if (
+            effective_purchase is not None
+            and effective_warranty is not None
+            and effective_warranty < effective_purchase
+        ):
+            errors.append("warranty_expires_on: cannot be earlier than purchase_date.")
+    for attr, provided, current in (
+        ("purchase_date", provided_purchase, asset.purchase_date),
+        ("warranty_expires_on", provided_warranty, asset.warranty_expires_on),
+        ("next_maintenance_due_on", provided_due, asset.next_maintenance_due_on),
+    ):
+        if provided is not None and provided != current:
+            add_change(
+                attr,
+                current,
+                provided,
+                current.isoformat() if current else None,
+                provided.isoformat(),
+            )
+
+    # --- location: reference only, never created ----------------------------
+    location_name = clean_optional_text(values.get("location"))
+    if location_name:
+        location_id, action = _resolve_location(session, location_name)
+        if action != "existing" or location_id is None:
+            errors.append(
+                f"location: no location named '{location_name}' exists; the update "
+                "mode cannot create locations."
+            )
+        elif location_id != asset.location_id:
+            old_name = asset.location.name if asset.location is not None else None
+            add_change("location_id", asset.location_id, location_id, old_name, location_name)
+
+    # --- custodian: workflow-only, mirrors the PATCH exclusion --------------
+    custodian_name = clean_optional_text(values.get("custodian"))
+    if custodian_name:
+        custodian_id, _action, ref_warnings = _resolve_custodian(session, custodian_name)
+        row.warnings.extend(ref_warnings)
+        if custodian_id is None:
+            errors.append(
+                f"custodian: no active custodian named '{custodian_name}' exists; "
+                "the update mode cannot create custodians."
+            )
+        elif custodian_id != asset.custodian_id:
+            errors.append(
+                "custodian: changing the custodian is a workflow action (assign/"
+                "transfer) and cannot be done via CSV; leave the cell empty to "
+                "keep the current custodian."
+            )
+
+    if not errors:
+        row.changes = changes
+        row.data = {
+            "asset_id": asset.id,
+            "asset_tag": tag,
+            "changes": changes,
+            "values": values_by_attr,
+            "previous": previous_by_attr,
+        }
+        if not changes:
+            row.warnings.append("no changes: every provided value already matches the asset.")
+
+
+def build_update_plan(session: Session, content: bytes, *, max_rows: int) -> ImportPlan:
+    """Parse and validate an UPDATE import (same structure rules as create)."""
+    file_sha256 = hashlib.sha256(content).hexdigest()
+    raw_rows = _parse_csv(content)
+    columns = _validate_header(raw_rows[0])
+
+    data_rows = raw_rows[1:]
+    if not data_rows:
+        raise BusinessError(
+            "csv_empty",
+            "The file has a header but no data rows.",
+            422,
+        )
+    if len(data_rows) > max_rows:
+        raise BusinessError(
+            "too_many_rows",
+            f"The file contains {len(data_rows)} data rows; the maximum is {max_rows}.",
+            422,
+            {"max_rows": max_rows},
+        )
+
+    rows: list[ImportRow] = []
+    seen_tags: dict[str, int] = {}
+    seen_serials: set[str] = set()
+    error_count = 0
+    warning_count = 0
+    valid_rows: list[dict] = []
+
+    for index, raw in enumerate(data_rows):
+        row_number = index + 2  # header is row 1
+        padded = list(raw) + [""] * (len(columns) - len(raw))
+        values = dict(zip(columns, padded, strict=False))
+        row = ImportRow(row_number=row_number, echo={"asset_tag": values.get("asset_tag", "")})
+        _validate_update_row(session, values, row, seen_tags, seen_serials)
+        error_count += len(row.errors)
+        warning_count += len(row.warnings)
+        if row.valid:
+            valid_rows.append(row.data)
+        rows.append(row)
+
+    return ImportPlan(
+        file_sha256=file_sha256,
+        rows=rows,
+        error_count=error_count,
+        warning_count=warning_count,
+        valid_rows=valid_rows,
+        new_location_names=[],
+        new_custodian_names=[],
+        mode="update",
+    )
+
+
+def preview_update_payload(plan: ImportPlan) -> dict:
+    def row_payload(row: ImportRow) -> dict:
+        valid = row.valid
+        return {
+            "row_number": row.row_number,
+            "result": "valid" if valid else "invalid",
+            "errors": row.errors,
+            "warnings": row.warnings,
+            "asset_tag": row.echo.get("asset_tag", ""),
+            "action": ("update" if row.changes else "none") if valid else "none",
+            "changes": row.changes if valid else [],
+        }
+
+    shown = plan.rows[:MAX_PREVIEW_ROWS_IN_RESPONSE]
+    return {
+        "summary": {
+            "total_rows": len(plan.rows),
+            "valid": len(plan.valid_rows),
+            "invalid": sum(1 for row in plan.rows if not row.valid),
+            "warning_count": plan.warning_count,
+            "update_count": sum(1 for data in plan.valid_rows if data["changes"]),
+            "no_change_count": sum(1 for data in plan.valid_rows if not data["changes"]),
+        },
+        "rows": [row_payload(row) for row in shown],
+        "rows_truncated": len(plan.rows) > MAX_PREVIEW_ROWS_IN_RESPONSE,
+        "preview_token": None,  # filled by the API layer (needs the secret)
+        "file_sha256": plan.file_sha256,
+    }
+
+
+def execute_update_import(
+    session: Session,
+    plan: ImportPlan,
+    *,
+    request_id: str,
+    actor_label: str,
+) -> dict:
+    """Apply the update plan in ONE transaction (the caller commits atomically).
+
+    Rows without changes are skipped (no version bump, no audit row). Each
+    updated asset gets version+1 and one `asset.updated` audit row whose
+    before/after hold exactly the changed attributes, marked source=csv_import.
+    """
+    updated_ids: list[int] = []
+    unchanged = 0
+    try:
+        for data in plan.valid_rows:
+            if not data["changes"]:
+                unchanged += 1
+                continue
+            asset = session.get(Asset, data["asset_id"])
+            if asset is None:  # cannot happen (no deletes), but stay honest
+                raise BusinessError(
+                    "import_conflict",
+                    "The database changed between preview and commit; the update "
+                    "was rejected completely (all-or-nothing).",
+                    409,
+                )
+            for attr, value in data["values"].items():
+                setattr(asset, attr, value)
+            asset.version = (asset.version or 1) + 1
+            asset.updated_at = utcnow()
+            session.flush()
+            audit_service.record_event(
+                session,
+                entity_type="asset",
+                entity_id=asset.id,
+                action="asset.updated",
+                before=dict(data["previous"]),
+                after={
+                    **data["values"],
+                    "source": "csv_import",
+                    "file_sha256": plan.file_sha256[:16],
+                },
+                request_id=request_id,
+                actor_label=actor_label,
+            )
+            updated_ids.append(asset.id)
+        session.flush()
+    except IntegrityError as exc:
+        session.rollback()
+        raise BusinessError(
+            "import_conflict",
+            "The database changed between preview and commit; the update was "
+            "rejected completely (all-or-nothing). Run a new preview.",
+            409,
+        ) from exc
+
+    return {
+        "updated_assets": len(updated_ids),
+        "unchanged_rows": unchanged,
+        "asset_ids": updated_ids,
         "file_sha256": plan.file_sha256,
     }

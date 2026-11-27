@@ -1,0 +1,5 @@
+asset_tag,name,category,manufacturer,model,serial_number,specifications,location,custodian,condition,purchase_date,warranty_expires_on,next_maintenance_due_on,notes
+IT-UP-0001,,,,Model Z,,,,,,,,,Sample: only the model changes
+IT-LT-0002,Renamed ThinkPad,,,,,,,,,,,,Sample: rename + note
+IT-PR-0001,,,,,,,,,poor,,,,Sample: condition change
+IT-MN-0002,,,,,,,,,,,2027-06-30,,Sample: warranty bump

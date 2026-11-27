@@ -18,11 +18,15 @@ from __future__ import annotations
 import csv
 import io
 
-from conftest import BASE_URL, save_evidence
+from conftest import BASE_URL, login, save_evidence
 from playwright.sync_api import Page, expect
 
 
 def test_asset_lifecycle_e2e(page: Page) -> None:
+    # ---------------------------------------------------------------- step -1
+    # The app runs in ENFORCED mode (a demo operator exists): sign in first.
+    login(page)
+
     # ---------------------------------------------------------------- step 0
     # Reference data through the Locations & Custodians page.
     page.goto(f"{BASE_URL}/locations-custodians")
@@ -109,6 +113,8 @@ def test_asset_lifecycle_e2e(page: Page) -> None:
     expect(page.get_by_text("asset.created")).to_be_visible()
     expect(page.get_by_text("asset.assign")).to_be_visible()
     expect(page.get_by_text("asset.status_changed").first).to_be_visible()
+    # Attribution: the audit rows carry the signed-in operator, not a label.
+    expect(page.get_by_text("demo").first).to_be_visible()
     save_evidence(page, "e2e-04-asset-history-audit.png", full_page=True)
 
     # Status transitions seen newest-first: the completion restore (with its

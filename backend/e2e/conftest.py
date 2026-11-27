@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPO_DIR = BACKEND_DIR.parent
@@ -75,6 +75,25 @@ def server_pair(tmp_path_factory):
     config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
     config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
     command.upgrade(config, "head")
+
+    # Provision the demo operator through the real CLI (ADR 0014): the app
+    # then runs in ENFORCED mode and the E2E flows must sign in first.
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/create_operator.py",
+            "--username",
+            "demo",
+            "--display-name",
+            "Demo Operator",
+            "--password-stdin",
+        ],
+        cwd=BACKEND_DIR,
+        env={**os.environ, "APP_DB_PATH": str(db_path)},
+        input=b"demo-pass-123\n",
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
 
     backend_env = dict(os.environ)
     backend_env["APP_DB_PATH"] = str(db_path)
@@ -145,6 +164,15 @@ def page(browser, server_pair):
     page.set_default_timeout(15000)
     yield page
     context.close()
+
+
+def login(page: Page) -> None:
+    """Sign in as the provisioned demo operator (enforced mode)."""
+    page.goto(f"{BASE_URL}/login")
+    page.get_by_label("Username").fill("demo")
+    page.get_by_label("Password").fill("demo-pass-123")
+    page.get_by_role("button", name="Sign in").click()
+    expect(page.get_by_text("Demo Operator")).to_be_visible()
 
 
 def save_evidence(page: Page, name: str, full_page: bool = False) -> Path:

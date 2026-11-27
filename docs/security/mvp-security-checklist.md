@@ -5,7 +5,8 @@ This checklist documents what was checked and how — it does NOT claim the app
 is hardened for LAN/public exposure. That requires a separate security phase
 (authentication, authorization, session/CSRF protection).
 
-Checked: 2026-11-27, against the running build in this repository.
+Checked: 2026-11-27 (updated for v2 slice 3), against the running build in
+this repository.
 
 | # | Check | Result | How it was verified |
 |---|---|---|---|
@@ -26,17 +27,20 @@ Checked: 2026-11-27, against the running build in this repository.
 | 15 | Foreign keys & enum CHECK constraints on | **pass** | `PRAGMA foreign_keys=ON` per connection (tested at DB level) |
 | 16 | No hard deletes | **pass** | no DELETE endpoints; history is append-only; retirement keeps everything (tested) |
 | 17 | Demo/synthetic data only | **pass** | seed data is fictional and labeled; no real inventory or personal data anywhere |
-| 18 | CSRF posture (honest limitation) | **partial, by design** | the browser talks same-origin through the proxy; workflow endpoints require a JSON body + `Idempotency-Key` custom header, which a plain cross-origin form POST cannot produce; the loopback bind is the primary control. A LAN/public deployment must add real CSRF protection in the security phase — this MVP does not claim CSRF hardening |
-| 19 | Authentication / authorization | **absent by scope** | documented everywhere (README, UI footer, ADR 0001/0009); the audit trail is explicitly not a security control |
+| 18 | CSRF posture (honest limitation) | **partial, mitigated** | session cookie is SameSite=Lax (cross-site POST does not attach it); write endpoints require a JSON body + `Idempotency-Key` custom header, which a plain cross-site form cannot produce; the loopback bind is the primary control. CSRF tokens remain future work for any non-loopback deployment |
+| 19 | Authentication / authorization | **implemented for writes (v2, ADR 0014)** | CLI-provisioned operator, scrypt-hashed passwords (salted, parameters encoded), HMAC-signed HttpOnly SameSite=Lax session cookie (12 h, per-process secret → restart signs out); one middleware enforces sign-in for POST/PATCH/PUT/DELETE under /api (bootstrap mode until the first operator exists); reads intentionally open — loopback remains the visibility boundary. No role separation, no login rate limiting, no server-side session revocation, no failed-login audit: recorded as next security candidates |
 | 20 | HTTPS / transport security | **absent by scope** | loopback traffic only; a public deployment would need TLS termination — out of MVP scope |
 
 ## Residual risks (explicit)
 
 - Anyone with local shell access (or access to the sandbox preview URL) can
-  read and modify all data. The preview is a demo surface for synthetic data.
-- `audit_events` is tamperable by direct DB access; `actor_label` is not a
-  verified identity.
+  READ all data; writes require the operator password, but the sandbox
+  preview is still a demo surface for synthetic data.
+- Sessions do not survive a backend restart and there is no server-side
+  revocation list — logout clears the cookie client-side.
+- No login rate limiting / lockout; the operator password is the only
+  secret, and it lives with the person running the app.
+- `audit_events` is tamperable by direct DB access; signed-in attribution is
+  real but the trail is not cryptographic.
 - SQLite is single-writer; no protection against concurrent-writer contention
   beyond `busy_timeout`.
-- No rate limiting: acceptable for a single operator; would be part of a
-  public-exposure phase together with authentication.

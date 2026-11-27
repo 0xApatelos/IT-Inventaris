@@ -128,3 +128,81 @@ async def commit_import(
     )
     headers = {"Idempotency-Replayed": "true"} if replayed else None
     return JSONResponse(status_code=status_code, content=body, headers=headers)
+
+
+@router.post("/assets/updates/preview")
+async def preview_update_import(
+    request: Request,
+    session: Session = Depends(get_db),
+) -> dict:
+    """Parse and validate an UPDATE file (existing tags). NEVER writes.
+
+    Same template as the create import; empty cells mean "leave unchanged".
+    The preview token is scoped to the update mode (ADR 0013): a token from
+    the create preview cannot authorize this commit.
+    """
+    settings = request.app.state.settings
+    content = await _read_limited(request, settings.max_import_bytes)
+    plan = import_service.build_update_plan(session, content, max_rows=settings.max_import_rows)
+    payload = import_service.preview_update_payload(plan)
+    payload["preview_token"] = import_service.sign_preview_token(
+        plan.file_sha256, _secret(request), scope="update"
+    )
+    return payload
+
+
+@router.post("/assets/updates/commit")
+async def commit_update_import(
+    request: Request,
+    session: Session = Depends(get_db),
+) -> JSONResponse:
+    """All-or-nothing commit of a previously previewed UPDATE file.
+
+    Same contract as the create commit: X-Preview-Token (update-scoped) +
+    Idempotency-Key, full re-parse/re-validation inside produce, one
+    transaction, replay-safe. Rows whose values already match the asset are
+    skipped (no version bump, no audit row).
+    """
+    settings = request.app.state.settings
+    key = idempotency_service.extract_idempotency_key(request)
+    content = await _read_limited(request, settings.max_import_bytes)
+    file_sha256 = hashlib.sha256(content).hexdigest()
+    endpoint = "POST /api/imports/assets/updates/commit"
+
+    def produce(s: Session) -> tuple[int, dict]:
+        plan = import_service.build_update_plan(s, content, max_rows=settings.max_import_rows)
+        invalid = [row for row in plan.rows if not row.valid]
+        if invalid:
+            first_errors = [
+                {"row_number": row.row_number, "errors": row.errors} for row in invalid[:10]
+            ]
+            raise BusinessError(
+                "csv_rows_invalid",
+                "The file contains invalid rows; nothing was updated "
+                "(all-or-nothing). Fix the rows and run a new preview.",
+                422,
+                {"invalid_count": len(invalid), "first_errors": first_errors},
+            )
+        import_service.verify_preview_token(
+            request.headers.get("X-Preview-Token"),
+            plan.file_sha256,
+            _secret(request),
+            scope="update",
+        )
+        body = import_service.execute_update_import(
+            s,
+            plan,
+            request_id=get_request_id(request),
+            actor_label=get_actor_label(request),
+        )
+        return 200, body
+
+    body, status_code, replayed = idempotency_service.execute_idempotent(
+        session,
+        key=key,
+        endpoint=endpoint,
+        payload={"file_sha256": file_sha256},
+        produce=produce,
+    )
+    headers = {"Idempotency-Replayed": "true"} if replayed else None
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
